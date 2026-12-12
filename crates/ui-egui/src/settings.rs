@@ -998,12 +998,133 @@ mod tests {
         // The wheel bends the selected channel and lets it go when another is selected; pressure goes to it too.
         let last = |app: &LoopcraftApp| app.session.log().back().map(|line| (line.command.clone(), line.params.clone())).unwrap_or_default();
         play(&mut app, "Keys", [0xE0, 0x7F, 0x7F]);
-        assert_eq!((app.bent, last(&app).0.as_str()), (Some(0), "channel.bend"));
+        assert_eq!((app.bent, last(&app).0.as_str()), (Some((0, 0)), "channel.bend"));
         play(&mut app, "Keys", [0xA0, 60, 127]);
         assert_eq!(last(&app), ("channel.pressure".to_string(), json!({"channel": 0, "key": 60, "amount": 1.0, "drag": "pressure"}).to_string()));
         app.session.channel = 1;
         app.midi_input();
         assert_eq!((app.bent, last(&app)), (None, ("channel.bend".to_string(), json!({"channel": 0, "amount": 0}).to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wheel_bends_held_voices_and_the_pedal_holds_them_unless_a_controller_link_takes_them() {
+        use loopcraft_project::{PITCH_BEND, TEMPO_RANGE};
+        let dir = sandbox("midi-bend");
+        let ctx = egui::Context::default();
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+        let play = |app: &mut LoopcraftApp, message| {
+            ports.sent.borrow_mut().push(("Keys", message));
+            app.midi_input();
+        };
+        // The pitch of what the renderer plays next, from the rising zero crossings of its left side.
+        let hz = |app: &LoopcraftApp| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; 44032];
+                out.chunks_mut(512).for_each(|block| r.render(block));
+                let left: Vec<f32> = out.iter().step_by(2).skip(2205).copied().collect();
+                left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+            })
+        };
+        let near = |hz: f32, want: f32| (hz / want - 1.0).abs() < 0.03;
+        app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+        sync(&mut app, &ctx);
+        // A plain sine an octave either way of the wheel, selected.
+        app.exec("channel.add", json!({"kind": "fm"}));
+        let ch = app.session.channel;
+        app.exec("channel.param", json!({"param": "amount", "value": 0.0}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+
+        play(&mut app, [0x90, 69, 127]);
+        assert!(near(hz(&app), 440.0), "{}", hz(&app));
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert!(near(hz(&app), 880.0), "all the way up bends the held voice the range: {}", hz(&app));
+        play(&mut app, [0xE0, 0, 0x20]);
+        assert!(near(hz(&app), 311.13), "half way down, six semitones: {}", hz(&app));
+
+        // The pedal holds the key let go; lifted, it lets it go.
+        play(&mut app, [0xB0, 64, 127]);
+        play(&mut app, [0x80, 69, 0]);
+        assert_eq!((app.held.len(), app.sustained.as_slice()), (1, &[69][..]));
+        play(&mut app, [0xB0, 64, 0]);
+        assert!(app.held.is_empty() && app.sustained.is_empty());
+
+        // Linked while the wheel is bent and the pedal down, the wheel moves the tempo and the pedal the
+        // channel's volume. Taking over, the wheel lets the bend go and the pedal what it held, recorded that long.
+        app.recording = true;
+        app.transport = crate::Transport { playing: true, tick: 0.0 };
+        play(&mut app, [0x90, 69, 127]);
+        play(&mut app, [0xB0, 64, 127]);
+        app.transport.tick = 24.0;
+        play(&mut app, [0x80, 69, 0]);
+        app.exec("controller.link", json!({"target": {"type": "tempo"}, "cc": PITCH_BEND}));
+        app.exec("controller.link", json!({"target": {"type": "channel-volume", "channel": ch + 1}, "cc": 64}));
+        app.exec("options.midiRemote", json!({"on": true}));
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert_eq!((app.session.project.tempo, app.bent), (TEMPO_RANGE.1, None));
+        assert!(near(hz(&app), 440.0), "the held voice is back in the middle: {}", hz(&app));
+        app.transport.tick = 48.0;
+        play(&mut app, [0xB0, 64, 0]);
+        assert!(app.session.project.channels[ch].volume == 0.0 && app.pedal.is_empty() && app.held.is_empty() && app.sustained.is_empty());
+        let notes: Vec<_> = app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len)).collect();
+        assert_eq!(notes, [(69, 0, 48)], "held until the pedal came up");
+        app.recording = false;
+        hz(&app);
+        play(&mut app, [0xB0, 64, 127]);
+        play(&mut app, [0x90, 60, 127]);
+        assert!(near(hz(&app), 261.63), "a new note is not bent: {}", hz(&app));
+        play(&mut app, [0x80, 60, 0]);
+        assert!(app.session.project.channels[ch].volume == 1.0 && app.pedal.is_empty() && app.held.is_empty(), "the key was let go, not held");
+
+        // In one poll, a knob that a waiting link learns does not take the unlinked pedal and wheel after it.
+        app.exec("controller.learn", json!({"target": {"type": "channel-pan", "channel": ch + 1}}));
+        ports.sent.borrow_mut().extend([("Keys", [0xB0, 10, 0]), ("Keys", [0xB1, 64, 127]), ("Keys", [0xE1, 0x7F, 0x7F])]);
+        app.midi_input();
+        assert!(app.session.project.controllers.iter().any(|l| (l.channel, l.cc) == (0, 10)));
+        assert_eq!((app.pedal.as_slice(), app.bent), (&[1][..], Some((ch, 1))));
+
+        // The linked pedal and wheel on MIDI channel 1 move their parameters, and leave the unlinked
+        // ones on channel 2 holding and bending.
+        play(&mut app, [0x90, 62, 127]);
+        play(&mut app, [0x80, 62, 0]);
+        play(&mut app, [0xB0, 64, 0]);
+        play(&mut app, [0xE0, 0, 0x40]);
+        assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[62][..], Some((ch, 1))));
+
+        // The pedal learns the volume it is linked to, and with multilink on, tweaked, the volume
+        // waits for a controller again. In one poll the pedal moves it, a knob relearns it, and the
+        // pedal after the knob plays.
+        app.exec("controller.learn", json!({"target": {"type": "channel-volume", "channel": ch + 1}}));
+        play(&mut app, [0xB0, 64, 127]);
+        app.exec("options.multilink", json!({"on": true}));
+        app.exec("channel.set", json!({"channel": ch, "volume": 0.5}));
+        assert_eq!(app.session.controllers.learning.len(), 1);
+        ports.sent.borrow_mut().extend([("Keys", [0xB0, 64, 0]), ("Keys", [0xB0, 11, 127]), ("Keys", [0xB0, 64, 127])]);
+        app.midi_input();
+        app.exec("options.multilink", json!({"on": false}));
+        let linked: Vec<_> = app.session.project.controllers.iter().map(|l| (l.channel, l.cc)).collect();
+        assert!(linked.contains(&(0, 11)) && !linked.contains(&(0, 64)), "{linked:?}");
+        assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[1, 0][..], 1.0));
+        // One pedal coming up leaves what the other still holds.
+        play(&mut app, [0xB1, 64, 0]);
+        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[62][..]));
+        play(&mut app, [0xB0, 64, 0]);
+        play(&mut app, [0xE1, 0, 0x40]);
+        assert!(app.pedal.is_empty() && app.sustained.is_empty() && app.held.is_empty() && app.bent.is_none());
+
+        // A parameter that waited but has left the project links nothing: the pedal it took still holds.
+        let gone = serde_json::from_value(json!({"type": "channel-pan", "channel": 99})).unwrap_or(loopcraft_project::Target::Tempo);
+        app.session.controllers.learning.push_back(gone);
+        play(&mut app, [0xB2, 64, 127]);
+        assert!(app.session.controllers.learning.is_empty() && !app.session.project.controllers.iter().any(|l| l.channel == 2));
+        assert_eq!(app.pedal, [2]);
+        play(&mut app, [0xB2, 64, 0]);
+        // Remote control off, they play again.
+        app.exec("options.midiRemote", json!({"on": false}));
+        play(&mut app, [0xE0, 0x7F, 0x7F]);
+        assert_eq!(app.bent, Some((ch, 0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
